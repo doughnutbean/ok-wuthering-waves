@@ -1,15 +1,9 @@
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock, call, patch
-
-import win32api
-import win32con
-import win32gui
-import win32process
-from pywintypes import error as Win32Error
+from unittest.mock import Mock, patch
 
 from ok import Box
-from ok.task.exceptions import CaptureException, WaitFailedException
+from ok.task.exceptions import WaitFailedException
 
 import src.task.MultiAccountDailyTask as multi_account_module
 from src.task.BaseWWTask import LOGIN_TEXTS
@@ -38,9 +32,6 @@ class FakeComboTask:
     def _login_combo(self):
         return 1
 
-    def _restore_default_interaction(self):
-        pass
-
     def ocr(self, *args, **kwargs):
         raise AssertionError('ComboBox path must not use OCR')
 
@@ -58,20 +49,6 @@ class FakeComboTask:
 
 
 class TestMultiAccountDailyTask(unittest.TestCase):
-
-    def test_window_info_extracts_handle_and_class_from_full_record(self):
-        window_info = (101, "game.exe", 1920, 1080, 0, 0, "Login", "#32770", 1.0)
-
-        self.assertEqual(
-            MultiAccountDailyTask._window_handle_and_class(window_info),
-            (101, "#32770"),
-        )
-
-    def test_window_info_accepts_legacy_handle_and_class_pair(self):
-        self.assertEqual(
-            MultiAccountDailyTask._window_handle_and_class((101, "#32770")),
-            (101, "#32770"),
-        )
 
     def test_account_dropdown_accepts_multiple_login_text_matches(self):
         account_box = object()
@@ -185,162 +162,6 @@ class TestMultiAccountDailyTask(unittest.TestCase):
         self.assertEqual(account, "Display Name")
 
 
-class TestForegroundLoginClick(unittest.TestCase):
-    def setUp(self):
-        self.frame = object()
-        self.login_button = Box(300, 220, 80, 20, name='登录')
-        self.task = SimpleNamespace(
-            hwnd=SimpleNamespace(hwnd=101, x=40, y=50, real_x_offset=12, real_y_offset=8, hwnds=[
-                (99,),
-                (102, 'game.exe', 800, 600, 40, 50, 'Login', '#32770', 1.0),
-            ]),
-            executor=SimpleNamespace(
-                method=SimpleNamespace(name='ForegroundBitBlt'),
-                next_frame=Mock(return_value=self.frame),
-            ),
-            log_info=Mock(),
-            sleep=Mock(),
-            ocr=Mock(return_value=[self.login_button]),
-            box_of_screen=Mock(return_value=Box(240, 180, 320, 240)),
-            _window_handle_and_class=MultiAccountDailyTask._window_handle_and_class,
-        )
-        self.task.find_boxes = MultiAccountDailyTask.find_boxes.__get__(self.task)
-        self.point = (392, 288)
-        self.mouse_event = Mock()
-        self.set_position = Mock()
-        self.foreground = Mock(return_value=102)
-        self.hit = Mock(return_value=102)
-        self.window_class = Mock(return_value='#32770')
-        self.enterContext(patch.multiple(
-            win32gui,
-            IsWindow=Mock(return_value=True),
-            GetForegroundWindow=self.foreground,
-            GetClassName=self.window_class,
-            WindowFromPoint=self.hit,
-            IsChild=Mock(return_value=False),
-        ))
-        self.enterContext(patch.multiple(
-            win32api,
-            SetCursorPos=self.set_position,
-            GetCursorPos=Mock(return_value=self.point),
-            mouse_event=self.mouse_event,
-        ))
-        self.enterContext(patch.object(
-            win32process, 'GetWindowThreadProcessId', return_value=(1, 2),
-        ))
-
-    def click_login(self):
-        return MultiAccountDailyTask._click_foreground_login_window(self.task)
-
-    def test_clicks_foreground_dialog_after_invalid_record(self):
-        self.assertTrue(self.click_login())
-        win32gui.IsWindow.assert_called_once_with(101)
-        self.task.executor.next_frame.assert_called_once_with(time_out=1)
-        self.task.ocr.assert_called_once_with(frame=self.frame)
-        self.set_position.assert_called_once_with(self.point)
-        self.assertEqual(self.mouse_event.call_args_list, [
-            call(win32con.MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0),
-            call(win32con.MOUSEEVENTF_LEFTUP, 0, 0, 0, 0),
-        ])
-        self.assertTrue(any('#32770 hwnd=102' in entry.args[0]
-                            for entry in self.task.log_info.call_args_list))
-
-    def test_skips_covered_dialog_or_other_foreground_window(self):
-        self.hit.return_value = 200
-        self.assertFalse(self.click_login())
-        self.foreground.return_value = 200
-        self.assertFalse(self.click_login())
-        self.set_position.assert_not_called()
-        self.mouse_event.assert_not_called()
-
-    def test_cursor_move_failure_skips_click(self):
-        self.set_position.side_effect = Win32Error(5, 'SetCursorPos', 'Access denied')
-        self.assertFalse(self.click_login())
-        self.mouse_event.assert_not_called()
-        self.assertIn('hwnd=102', self.task.log_info.call_args.args[0])
-
-    def test_foreground_change_after_cursor_move_skips_click(self):
-        self.foreground.side_effect = [102, 102, 200]
-        self.assertFalse(self.click_login())
-        self.set_position.assert_called_once_with(self.point)
-        self.mouse_event.assert_not_called()
-
-    def test_agreement_dialog_never_receives_direct_click(self):
-        self.window_class.return_value = 'CAgreementDlg'
-        self.assertFalse(self.click_login())
-        self.task.ocr.assert_not_called()
-        self.set_position.assert_not_called()
-        self.mouse_event.assert_not_called()
-
-    def test_missing_or_ambiguous_login_button_skips_direct_click(self):
-        for texts in (
-            [],
-            [Box(300, 220, 80, 20, name='Login help')],
-            [Box(20, 20, 80, 20, name='登录')],
-            [self.login_button, Box(300, 260, 80, 20, name='Log in')],
-            [self.login_button, Box(300, 260, 80, 20, name='+86')],
-        ):
-            with self.subTest(texts=texts):
-                self.task.ocr.return_value = texts
-                self.assertFalse(self.click_login())
-        self.set_position.assert_not_called()
-        self.mouse_event.assert_not_called()
-
-    def test_missing_foreground_frame_skips_direct_click(self):
-        self.task.executor.next_frame.return_value = None
-        self.assertFalse(self.click_login())
-        self.task.ocr.assert_not_called()
-        self.set_position.assert_not_called()
-        self.mouse_event.assert_not_called()
-
-    def test_foreground_capture_failure_continues_login_with_default_interaction(self):
-        account = 'aa****01@example.com'
-        login = Mock()
-        self.task.executor.next_frame.side_effect = CaptureException('foreground capture unavailable')
-        self.task.executor.get_task_by_class = Mock(return_value=None)
-        self.task._login_combo = Mock(return_value=None)
-        self.task._sync_account_selection_interaction = Mock()
-        self.task.find_account_drop_down = Mock(return_value=None)
-        self.task.do_find_account_drop_down = Mock(return_value=None)
-        self.task.wait_until = Mock(return_value=account)
-        self.task._detect_current_account_from_login = Mock(return_value=account)
-        self.task._same_account = MultiAccountDailyTask._same_account.__get__(self.task)
-        self.task._dump_windows = Mock()
-        self.task._click_foreground_login_window = self.click_login
-        self.task._restore_default_interaction = login.restore_default_interaction
-        self.task.ensure_main = login.ensure_main
-        self.task.tr = lambda message: message
-        self.task.logged_in = True
-
-        self.assertEqual(MultiAccountDailyTask._select_and_login_account(self.task), account)
-        self.assertFalse(self.task.logged_in)
-        self.assertEqual(login.mock_calls, [
-            call.restore_default_interaction(),
-            call.ensure_main(time_out=180),
-            call.restore_default_interaction(),
-        ])
-        self.task.executor.next_frame.assert_called_once_with(time_out=1)
-        self.task.ocr.assert_not_called()
-        self.set_position.assert_not_called()
-        self.mouse_event.assert_not_called()
-        self.assertTrue(any('hwnd=102: foreground capture unavailable' in entry.args[0]
-                            for entry in self.task.log_info.call_args_list))
-
-    def test_cancel_releases_left_button(self):
-        self.task.sleep.side_effect = RuntimeError('cancelled')
-        with self.assertRaisesRegex(RuntimeError, 'cancelled'):
-            self.click_login()
-        self.mouse_event.assert_called_with(win32con.MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
-
-    def test_child_session_skips_local_click_and_interaction_switch(self):
-        self.task.hwnd = SimpleNamespace(is_child_session=True)
-        self.assertFalse(self.click_login())
-        MultiAccountDailyTask._sync_account_selection_interaction(self.task)
-        self.foreground.assert_not_called()
-        self.set_position.assert_not_called()
-        self.mouse_event.assert_not_called()
-
-
 class TestKeyboardFallback(unittest.TestCase):
     accounts = ('aa****01@example.com', 'bb****02@example.com', 'cc****03@example.com.hk')
 
@@ -377,55 +198,6 @@ class TestKeyboardFallback(unittest.TestCase):
         self.assertEqual([entry.args[0] for entry in task.send_key.call_args_list], ['down', 'down', 'enter'])
 
 
-class TestAdaptiveInteraction(unittest.TestCase):
-    def setUp(self):
-        self.task = SimpleNamespace(
-            hwnd=SimpleNamespace(is_foreground=Mock(return_value=True)),
-            executor=SimpleNamespace(device_manager=SimpleNamespace(config={'windows': {
-                'interaction': 'PostMessage',
-                'capture_method': ['WGC', 'BitBlt_RenderFull'],
-                'hwnd_class': 'UnrealWindow',
-            }})),
-            _account_selection_interaction=None,
-            _original_windows_config=None,
-            update_capture=Mock(),
-            log_info=Mock(),
-            tr=lambda message: message,
-        )
-        self.task._is_game_foreground = MultiAccountDailyTask._is_game_foreground.__get__(self.task)
-        self.task._ensure_account_selection_interaction = (
-            MultiAccountDailyTask._ensure_account_selection_interaction.__get__(self.task)
-        )
-
-    def test_sync_foreground_switches_to_pydirect_once(self):
-        MultiAccountDailyTask._sync_account_selection_interaction(self.task)
-        self.assertEqual(self.task._account_selection_interaction, 'PyDirect')
-
-        MultiAccountDailyTask._sync_account_selection_interaction(self.task)
-        self.task.update_capture.assert_called_once_with({
-            'windows': {'interaction': 'PyDirect', 'capture_method': 'ForegroundBitBlt'},
-        })
-
-    def test_sync_background_switches_to_postmessage_once(self):
-        self.task.hwnd.is_foreground.return_value = False
-
-        MultiAccountDailyTask._sync_account_selection_interaction(self.task)
-        self.assertEqual(self.task._account_selection_interaction, 'PostMessage')
-
-        MultiAccountDailyTask._sync_account_selection_interaction(self.task)
-        self.task.update_capture.assert_not_called()
-
-    def test_restore_default_clears_state(self):
-        original_windows_config = self.task.executor.device_manager.config['windows'].copy()
-        self.task._ensure_account_selection_interaction('PyDirect')
-        self.task.update_capture.reset_mock()
-
-        MultiAccountDailyTask._restore_default_interaction(self.task)
-
-        self.task.update_capture.assert_called_once_with({'windows': original_windows_config})
-        self.assertIsNone(self.task._account_selection_interaction)
-
-
 class TestAccountSweep(unittest.TestCase):
     def test_selection_ends_the_sweep_once_every_detected_account_is_done(self):
         class AccountBox:
@@ -447,9 +219,7 @@ class TestAccountSweep(unittest.TestCase):
 
             _is_done = MultiAccountDailyTask._is_done
             _login_combo = lambda self: None
-            _sync_account_selection_interaction = lambda self: None
             _select_account_by_keyboard = lambda self: None
-            _restore_default_interaction = lambda self: None
             _click_account_in_list = MultiAccountDailyTask._click_account_in_list
 
             def ocr(self, match=None):
@@ -502,9 +272,7 @@ class TestAccountSweep(unittest.TestCase):
 
             _is_done = MultiAccountDailyTask._is_done
             _login_combo = lambda self: None
-            _sync_account_selection_interaction = lambda self: None
             _select_account_by_keyboard = lambda self: None
-            _restore_default_interaction = lambda self: None
             _click_account_in_list = MultiAccountDailyTask._click_account_in_list
 
             def ocr(self, match=None):
@@ -539,6 +307,63 @@ class TestAccountSweep(unittest.TestCase):
 
         with self.assertRaises(WaitFailedException):
             MultiAccountDailyTask._select_and_login_account(FakeTask())
+
+
+class TestLoginAfterSelection(unittest.TestCase):
+    account = 'aa****01@example.com'
+
+    def make_task(self, child_session):
+        task = Mock()
+        task.hwnd = SimpleNamespace(is_child_session=child_session, hwnd=101)
+        task.executor.get_task_by_class = Mock(return_value=None)
+        task._login_combo = Mock(return_value=None)
+        task.find_account_drop_down = Mock(return_value=None)
+        task.do_find_account_drop_down = Mock(return_value=None)
+        task.wait_until = Mock(return_value=self.account)
+        task._detect_current_account_from_login = Mock(return_value=self.account)
+        task._same_account = MultiAccountDailyTask._same_account.__get__(task)
+        task.tr = lambda message: message
+        task.logged_in = True
+        return task
+
+    def test_desktop_session_clicks_login_before_waiting_for_main(self):
+        task = self.make_task(child_session=False)
+
+        self.assertEqual(MultiAccountDailyTask._select_and_login_account(task), self.account)
+
+        task._click_login_button.assert_called_once_with()
+        task.ensure_main.assert_called_once_with(time_out=180)
+        self.assertFalse(task.logged_in)
+        task.update_capture.assert_not_called()
+
+    def test_child_session_leaves_login_to_ensure_main(self):
+        task = self.make_task(child_session=True)
+
+        self.assertEqual(MultiAccountDailyTask._select_and_login_account(task), self.account)
+
+        task._click_login_button.assert_not_called()
+        task.ensure_main.assert_called_once_with(time_out=180)
+        task.update_capture.assert_not_called()
+
+    def test_child_session_skips_host_combo_lookup(self):
+        task = SimpleNamespace(hwnd=SimpleNamespace(is_child_session=True, hwnd=101))
+        with patch.object(multi_account_module, 'find_login_combo') as find_combo:
+            self.assertIsNone(MultiAccountDailyTask._login_combo(task))
+        find_combo.assert_not_called()
+
+    def test_login_button_click_uses_ocr_match_or_center_fallback(self):
+        task = Mock()
+        login = Box(900, 560, 120, 40, name='登录')
+        task.find_boxes.return_value = [login]
+        MultiAccountDailyTask._click_login_button(task)
+        task.click.assert_called_once_with([login], after_sleep=3)
+        task.click_relative.assert_not_called()
+
+        task = Mock()
+        task.find_boxes.return_value = []
+        MultiAccountDailyTask._click_login_button(task)
+        task.click.assert_not_called()
+        task.click_relative.assert_called_once_with(0.5, 0.568, hcenter=True, vcenter=True, after_sleep=3)
 
 
 if __name__ == "__main__":
